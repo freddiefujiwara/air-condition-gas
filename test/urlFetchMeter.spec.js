@@ -125,6 +125,11 @@ function ownerSessionRows(token) {
 }
 
 const parse = (output) => JSON.parse(output.text ?? output.content);
+function setLockService(value) {
+  vi.stubGlobal('LockService', value);
+  if (lastSandbox) lastSandbox.LockService = value;
+}
+
 
 beforeEach(() => {
   pacificDate = '2026-12-22';
@@ -171,16 +176,122 @@ describe('urlFetch meter pending/flush', () => {
     expect(store.get('urlfetch_count_2026-12-22')).toBe('50');
   });
 
-  it('flushes on a fetch at least 10 seconds after the first pending count', async () => {
+  it('flushes 10 seconds after the first pending count only once pending reaches 20', async () => {
     const Code = await load();
     Code.recordUrlFetch_(1);
+    nowMs += 10000;
+    Code.recordUrlFetch_(1);
+    // 10 seconds elapsed but pending (2) is below 20: no flush, and
+    // the pending count is kept for later accumulation, not dropped.
+    expect(calls.set).toBe(0);
+    Code.recordUrlFetch_(17);
+    expect(calls.set).toBe(0);
+    Code.recordUrlFetch_(1);
+    expect(calls.set).toBe(1);
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('20');
+  });
+
+  it('does not flush at 20 pending before 10 seconds have elapsed', async () => {
+    const Code = await load();
+    Code.recordUrlFetch_(19);
     nowMs += 9999;
     Code.recordUrlFetch_(1);
     expect(calls.set).toBe(0);
     nowMs += 1;
     Code.recordUrlFetch_(1);
     expect(calls.set).toBe(1);
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('21');
+  });
+
+  it('drops fewer than 20 pending counts at entry exit and flushes 20', async () => {
+    const Code = await load();
+    Code.recordUrlFetch_(19);
+    Code.flushUrlFetchCountAtExit_();
+    // No property read or write at all for a small execution, and
+    // the dropped count is not deferred to a later flush.
+    expect(calls.get).toBe(0);
+    expect(calls.set).toBe(0);
+    expect(store.has('urlfetch_count_2026-12-22')).toBe(false);
+    Code.flushUrlFetchCount_();
+    expect(calls.set).toBe(0);
+    Code.recordUrlFetch_(20);
+    Code.flushUrlFetchCountAtExit_();
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('20');
+  });
+
+  it('flushes under the script lock and drops the count when the lock is held', async () => {
+    const Code = await load();
+    const tryLock = vi.fn(() => true);
+    const releaseLock = vi.fn();
+    setLockService({ getScriptLock: () => ({ tryLock, releaseLock }) });
+    Code.recordUrlFetch_(3);
+    Code.flushUrlFetchCount_();
+    expect(tryLock).toHaveBeenCalledWith(1000);
+    expect(releaseLock).toHaveBeenCalledTimes(1);
     expect(store.get('urlfetch_count_2026-12-22')).toBe('3');
+
+    const releaseHeld = vi.fn();
+    setLockService({
+      getScriptLock: () => ({ tryLock: () => false, releaseLock: releaseHeld }),
+    });
+    const getBefore = calls.get;
+    const setBefore = calls.set;
+    Code.recordUrlFetch_(2);
+    Code.flushUrlFetchCount_();
+    // Lock unavailable: the count is dropped with no property
+    // read/write and no release of a lock never taken.
+    expect(calls.get).toBe(getBefore);
+    expect(calls.set).toBe(setBefore);
+    expect(releaseHeld).not.toHaveBeenCalled();
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('3');
+    Code.flushUrlFetchCount_();
+    expect(calls.set).toBe(setBefore);
+  });
+
+  it('still flushes when LockService is missing or null', async () => {
+    let Code = await load();
+    setLockService(undefined);
+    Code.recordUrlFetch_(1);
+    Code.flushUrlFetchCount_();
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('1');
+
+    Code = await load();
+    setLockService(null);
+    Code.recordUrlFetch_(1);
+    Code.flushUrlFetchCount_();
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('1');
+  });
+
+  it('swallows lock failures without blocking or double-counting', async () => {
+    const Code = await load();
+    setLockService({
+      getScriptLock: () => { throw new Error('lock down'); },
+    });
+    Code.recordUrlFetch_(1);
+    expect(() => Code.flushUrlFetchCount_()).not.toThrow();
+    expect(calls.set).toBe(0);
+
+    setLockService({
+      getScriptLock: () => ({
+        tryLock: () => { throw new Error('tryLock down'); },
+        releaseLock: vi.fn(),
+      }),
+    });
+    Code.recordUrlFetch_(1);
+    expect(() => Code.flushUrlFetchCount_()).not.toThrow();
+    expect(calls.set).toBe(0);
+
+    // A release failure after the write is swallowed too; the
+    // count that landed stays landed exactly once.
+    setLockService({
+      getScriptLock: () => ({
+        tryLock: () => true,
+        releaseLock: () => { throw new Error('release down'); },
+      }),
+    });
+    Code.recordUrlFetch_(1);
+    expect(() => Code.flushUrlFetchCount_()).not.toThrow();
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('1');
   });
 
   it('flushes before reading stats and prunes day keys older than 14 days', async () => {
@@ -312,7 +423,10 @@ describe('urlFetch meter pending/flush', () => {
 
 describe('urlfetch_stats auth (air-condition-gas)', () => {
   it('rejects unauthenticated reads, including via the public JSONP path', async () => {
-    const Code = await load({ WRITE_TOKEN: 'write-token', 'urlfetch_count_2026-12-22': '9' });
+    const Code = await load({
+      WRITE_TOKEN: 'write-token-fixture',
+      URLFETCH_STATS_TOKEN: 'stats-token-fixture',
+    });
     expect(parse(Code.doGet({ parameter: { action: 'urlfetch_stats' } })))
       .toEqual({ ok: false, error: 'unauthorized' });
     expect(parse(Code.doGet({ parameter: { action: 'urlfetch_stats', callback: 'cb' } })))
@@ -320,19 +434,55 @@ describe('urlfetch_stats auth (air-condition-gas)', () => {
     expect(parse(Code.doGet({ parameter: { action: 'urlfetch_stats', token: 'wrong' } })).ok).toBe(false);
   });
 
-  it('fails closed when WRITE_TOKEN is unset', async () => {
-    const Code = await load({ 'urlfetch_count_2026-12-22': '9' });
-    expect(parse(Code.doGet({ parameter: { action: 'urlfetch_stats', token: 'anything' } })).ok).toBe(false);
+  it('rejects the write token: stats need their dedicated token', async () => {
+    const Code = await load({
+      WRITE_TOKEN: 'write-token-fixture',
+      URLFETCH_STATS_TOKEN: 'stats-token-fixture',
+      'urlfetch_count_2026-12-22': '9',
+    });
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'write-token-fixture' },
+    }))).toEqual({ ok: false, error: 'unauthorized' });
   });
 
-  it('allows the write token and flushes pending at doGet exit', async () => {
-    const Code = await load({ WRITE_TOKEN: 'write-token', 'urlfetch_count_2026-12-22': '9' });
+  it('fails closed when URLFETCH_STATS_TOKEN is unset, even for the write token', async () => {
+    const Code = await load({
+      WRITE_TOKEN: 'write-token-fixture',
+      'urlfetch_count_2026-12-22': '9',
+    });
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'write-token-fixture' },
+    })).ok).toBe(false);
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'anything' },
+    })).ok).toBe(false);
+  });
+
+  it('allows the dedicated stats token and flushes pending before reading', async () => {
+    const Code = await load({
+      WRITE_TOKEN: 'write-token-fixture',
+      URLFETCH_STATS_TOKEN: 'stats-token-fixture',
+      'urlfetch_count_2026-12-22': '9',
+    });
     Code.meteredFetch_('https://example.com/');
     expect(calls.set).toBe(0);
-    expect(parse(Code.doGet({ parameter: { action: 'urlfetch_stats', token: 'write-token' } })))
-      .toEqual({ ok: true, counts: { '2026-12-22': 10 } });
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'stats-token-fixture' },
+    }))).toEqual({ ok: true, counts: { '2026-12-22': 10 } });
+  });
+
+  it('drops small pending counts at doGet exit and flushes 20', async () => {
+    const Code = await load({
+      WRITE_TOKEN: 'write-token-fixture',
+      URLFETCH_STATS_TOKEN: 'stats-token-fixture',
+    });
     Code.meteredFetch_('https://example.com/');
+    expect(calls.set).toBe(0);
     Code.doGet({ parameter: { action: 'urlfetch_stats' } });
-    expect(store.get('urlfetch_count_2026-12-22')).toBe('11');
+    expect(calls.set).toBe(0);
+    expect(store.has('urlfetch_count_2026-12-22')).toBe(false);
+    Code.recordUrlFetch_(20);
+    Code.doGet({ parameter: { action: 'urlfetch_stats' } });
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('20');
   });
 });

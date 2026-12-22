@@ -203,20 +203,22 @@ describe('urlFetch meter pending/flush', () => {
     expect(store.get('urlfetch_count_2026-12-22')).toBe('21');
   });
 
-  it('drops fewer than 20 pending counts at entry exit and flushes 20', async () => {
+  it('flushes even a single pending count at entry exit', async () => {
     const Code = await load();
+    // This app fetches at most twice per execution (turnOnAC), so
+    // dropping fewer than 20 at exit left the counts empty.
+    Code.recordUrlFetch_(1);
+    Code.flushUrlFetchCountAtExit_();
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('1');
     Code.recordUrlFetch_(19);
     Code.flushUrlFetchCountAtExit_();
-    // No property read or write at all for a small execution, and
-    // the dropped count is not deferred to a later flush.
-    expect(calls.get).toBe(0);
-    expect(calls.set).toBe(0);
-    expect(store.has('urlfetch_count_2026-12-22')).toBe(false);
-    Code.flushUrlFetchCount_();
-    expect(calls.set).toBe(0);
-    Code.recordUrlFetch_(20);
-    Code.flushUrlFetchCountAtExit_();
     expect(store.get('urlfetch_count_2026-12-22')).toBe('20');
+    // Exit with nothing pending is a no-op: no property read/write.
+    const getBefore = calls.get;
+    const setBefore = calls.set;
+    Code.flushUrlFetchCountAtExit_();
+    expect(calls.get).toBe(getBefore);
+    expect(calls.set).toBe(setBefore);
   });
 
   it('flushes under the script lock and drops the count when the lock is held', async () => {
@@ -445,6 +447,19 @@ describe('urlfetch_stats auth (air-condition-gas)', () => {
     }))).toEqual({ ok: false, error: 'unauthorized' });
   });
 
+  it('stats token opens only urlfetch_stats, not writes', async () => {
+    const Code = await load({
+      WRITE_TOKEN: 'write-token-fixture',
+      URLFETCH_STATS_TOKEN: 'stats-token-fixture',
+    });
+    expect(Code.doGet({
+      parameter: { t: '24', h: '60', token: 'stats-token-fixture' },
+    }).text).toBe('NG');
+    expect(Code.doGet({
+      parameter: { s: 'status', t: 'off', token: 'stats-token-fixture' },
+    }).text).toBe('NG');
+  });
+
   it('fails closed when URLFETCH_STATS_TOKEN is unset, even for the write token', async () => {
     const Code = await load({
       WRITE_TOKEN: 'write-token-fixture',
@@ -471,7 +486,7 @@ describe('urlfetch_stats auth (air-condition-gas)', () => {
     }))).toEqual({ ok: true, counts: { '2026-12-22': 10 } });
   });
 
-  it('drops small pending counts at doGet exit and flushes 20', async () => {
+  it('flushes small pending counts at doGet exit', async () => {
     const Code = await load({
       WRITE_TOKEN: 'write-token-fixture',
       URLFETCH_STATS_TOKEN: 'stats-token-fixture',
@@ -479,10 +494,9 @@ describe('urlfetch_stats auth (air-condition-gas)', () => {
     Code.meteredFetch_('https://example.com/');
     expect(calls.set).toBe(0);
     Code.doGet({ parameter: { action: 'urlfetch_stats' } });
-    expect(calls.set).toBe(0);
-    expect(store.has('urlfetch_count_2026-12-22')).toBe(false);
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('1');
     Code.recordUrlFetch_(20);
     Code.doGet({ parameter: { action: 'urlfetch_stats' } });
-    expect(store.get('urlfetch_count_2026-12-22')).toBe('20');
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('21');
   });
 });

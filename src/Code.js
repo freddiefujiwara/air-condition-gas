@@ -331,17 +331,15 @@ function turnOnACInner_() {
 // accumulated in execution memory (pending) and flushed to script
 // properties only when pending reaches 50, when a fetch happens at
 // least 10 seconds after the first pending count and pending is at
-// least 20, before the stats are read (regardless of the pending
-// count), or at the exit of a main entry point when pending is at
-// least 20 (flushUrlFetchCountAtExit_ in a finally block).
-// Best-effort, deliberately under-counting: an execution that ends
-// with fewer than 20 pending fetches drops them instead of writing
-// script properties, so a single-fetch execution never pays a
-// property read/write for metering, and a flush that cannot take
-// the script lock promptly drops its count too. The totals are
-// therefore a lower bound, most visibly for apps made of many small
-// executions; they exist to find the heavy UrlFetch consumers, not
-// as exact accounting. One flush is one getProperty + one
+// least 20, before the stats are read, or at the exit of a main
+// entry point (flushUrlFetchCountAtExit_ in a finally block), which
+// flushes whatever is pending however small. The exit flush must
+// not drop small counts: this app's executions fetch at most twice
+// (turnOnAC), so dropping fewer than 20 at exit left the counts
+// permanently empty. Best-effort still: a flush that cannot take
+// the script lock promptly drops its count, so the totals are a
+// lower bound; they exist to find the heavy UrlFetch consumers,
+// not as exact accounting. One flush is one getProperty + one
 // setProperty for the day key (plus pruning of day keys older than
 // 14 days), taken under LockService.getScriptLock() so concurrent
 // executions cannot overwrite each other's increment. Metering
@@ -399,14 +397,9 @@ export function flushUrlFetchCount_() {
   } catch (e) { /* metering only */ }
 }
 export function flushUrlFetchCountAtExit_() {
-  if (urlFetchPending_ < 20) {
-    // Drop small executions: no property read/write at exit (see
-    // the under-counting note above).
-    urlFetchPending_ = 0;
-    urlFetchPendingSince_ = 0;
-    urlFetchPendingDate_ = '';
-    return;
-  }
+  // Flush even a single pending fetch: dropping fewer than 20 here
+  // left counts empty for an app whose executions fetch at most
+  // twice. flushUrlFetchCount_() is a no-op when nothing is pending.
   flushUrlFetchCount_();
 }
 export function recordUrlFetch_(count) {

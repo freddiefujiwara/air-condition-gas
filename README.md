@@ -36,6 +36,12 @@ GET /exec?s=status&t=<status>
 GET /exec?callback=<callback>
 ```
 
+### UrlFetch counts (stats token only)
+
+```
+GET /exec?action=urlfetch_stats&token=<URLFETCH_STATS_TOKEN>
+```
+
 ## OpenAPI
 
 See `openapi.yaml` in the repository root for the OpenAPI 3.0 definition of the `/exec` endpoint.
@@ -61,3 +67,7 @@ script properties, not in this repository:
   (base URL + device path).
 - `SWITCHBOT_CUSTOM_URL`: prefix for the custom remote commands
   (base URL + device path).
+- `URLFETCH_STATS_TOKEN`: dedicated token for the `urlfetch_stats`
+  action above. It opens only that action (not writes), and while
+  it is unset the stats read fails closed. Set it per project
+  (staging and production); never commit its value.

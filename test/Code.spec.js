@@ -8,6 +8,7 @@ const loadCode = async ({
   conditionsRowValues = [1],
   settingsValues = null,
   statusValue = "off",
+  omitProperties = [],
 } = {}) => {
   const outputState = { content: "", mimeType: "" };
   const output = {
@@ -111,7 +112,7 @@ const loadCode = async ({
     getScriptProperties: vi.fn(() => ({
       getProperty: vi.fn(
         (name) =>
-          ({
+          omitProperties.includes(name) ? null : ({
             SWITCHBOT_AC_URL: "http://home-api.example/switchbot-ac/-d/AC-DEVICE",
             SWITCHBOT_CUSTOM_URL:
               "http://home-api.example/switchbot-custom/-d/CUSTOM-DEVICE",
@@ -437,5 +438,21 @@ describe("turnOnAC", () => {
     expect(statusRange.setValue).toHaveBeenCalledWith("cool");
     expect(Logger.log).toHaveBeenCalledWith(settings);
     expect(Logger.log).toHaveBeenCalledWith(27);
+  });
+
+  it("throws when the HOME_API_TOKEN script property is not set", async () => {
+    const settings = buildSettings({ hot_buttom: 19, hot: 23 });
+    const { module, UrlFetchApp, statusRange } = await loadCode({
+      temperature: 18,
+      settingsValues: settingsValuesFrom(settings),
+      statusValue: "off",
+      omitProperties: ["HOME_API_TOKEN"],
+    });
+
+    expect(() => module.turnOnAC()).toThrow(
+      "script property HOME_API_TOKEN is not set"
+    );
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
+    expect(statusRange.setValue).not.toHaveBeenCalled();
   });
 });
